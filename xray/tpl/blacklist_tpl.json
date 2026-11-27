@@ -35,6 +35,7 @@
         "port": "",
         "outboundTag": "direct",
         "domain": [],
+        "domainSources": ["direct_custom/final_rules.txt"],
         "enabled": true,
         "remarks": "Direct|Custom"
     },
@@ -42,6 +43,7 @@
         "port": "",
         "outboundTag": "proxy",
         "domain": [],
+        "domainSources": ["proxy_devops/final_rules.txt"],
         "enabled": true,
         "remarks": "Proxy|DevOps"
     },
@@ -49,6 +51,7 @@
         "port": "",
         "outboundTag": "proxy",
         "domain": [],
+        "domainSources": ["proxy_speedup/final_rules.txt"],
         "enabled": true,
         "remarks": "Proxy|SpeedUP"
     },

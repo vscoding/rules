@@ -18,8 +18,18 @@
         "port": "",
         "outboundTag": "proxy",
         "domain": [],
+        "domainSources": ["proxy_devops/jsons/openai.txt"],
         "enabled": true,
         "remarks": "Proxy|OpenAI"
+    },
+    {
+        "port": "",
+        "outboundTag": "proxy",
+        "domain": [],
+        "domainSources": ["proxy_devops/jsons/gemini.txt"],
+        "requireDomains": true,
+        "enabled": true,
+        "remarks": "Proxy|Gemini"
     },
     {
         "port": "",

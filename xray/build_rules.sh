@@ -14,22 +14,13 @@ if is_windows; then
   export MSYS_NO_PATHCONV=1
 fi
 
-BLACKLIST_TPL_JSON="tpl/blacklist_tpl.json"
-WHITELIST_TPL_JSON="tpl/whitelist_tpl.json"
-BLACKLIST_HK_TPL_JSON="tpl/blacklist_hk_tpl.json"
-
-BLACKLIST_JSON="blacklist.json"
-WHITELIST_JSON="whitelist.json"
-BLACKLIST_HK_JSON="blacklist_hk.json"
-
-DEVOPS_TXT="proxy_devops/final_rules.txt"
-SPEEDUP_TXT="proxy_speedup/final_rules.txt"
-DIRECT_CUSTOM_TXT="direct_custom/final_rules.txt"
-OPENAI_TXT="proxy_devops/jsons/openai.txt"
-
 build_domains_json() {
   local txt_file="$1"
-  [ ! -f "$txt_file" ] && echo "[]" && return 0
+  if [ ! -f "$txt_file" ]; then
+    log_info "proxy" "domain source not found: $txt_file" >&2
+    echo "[]"
+    return 0
+  fi
 
   jq -Rn '[
       inputs
@@ -47,79 +38,65 @@ run_gen_scripts() {
   bash proxy_speedup/gen-txt.sh "$force_choice"
 }
 
-generate_main_rules() {
-  log_info "proxy" "build domain json from generated final_rules.txt"
-  local devops_domains_json
-  local speedup_domains_json
-  local direct_custom_domains_json
+render_rules() {
+  local template="$1" sources source
+  sources=$(jq -ers '
+    if length != 1 or (.[0] | type != "array" or length == 0) then
+      error("expected one nonempty rule array")
+    else
+      .[0]
+    end |
+    [ .[] | select(has("domainSources")) | .domainSources |
+      if type == "array" and length > 0 and all(.[]; type == "string" and length > 0 and (test("[\r\n]") | not)) then
+        .[]
+      else
+        error("domainSources must be a nonempty array of file paths")
+      end
+    ] | unique | join("\n")
+  ' "$template") || return 1
 
-  devops_domains_json=$(build_domains_json "$DEVOPS_TXT")
-  speedup_domains_json=$(build_domains_json "$SPEEDUP_TXT")
-  direct_custom_domains_json=$(build_domains_json "$DIRECT_CUSTOM_TXT")
-
-  log_info "proxy" "generate $BLACKLIST_JSON from $BLACKLIST_TPL_JSON"
-  local tmp_blacklist
-  tmp_blacklist=$(mktemp)
-  jq \
-    --argjson devops "$devops_domains_json" \
-    --argjson speedup "$speedup_domains_json" \
-    --argjson direct_custom "$direct_custom_domains_json" \
-    '
-      map(
-        if .remarks == "Proxy|DevOps" then
-          .domain = ((.domain // []) + $devops | unique)
-        elif .remarks == "Proxy|SpeedUP" then
-          .domain = ((.domain // []) + $speedup | unique)
-        elif .remarks == "Direct|Custom" then
-          .domain = ((.domain // []) + $direct_custom | unique)
+  {
+    if [ -n "$sources" ]; then
+      while IFS= read -r source; do
+        source=${source%$'\r'}
+        build_domains_json "$source" | jq -c --arg source "$source" '{($source): .}' || return 1
+      done <<< "$sources"
+    fi
+  } | jq -e -s --slurpfile template "$template" '
+    (add // {}) as $sources |
+    $template[0] | map(
+      if has("domainSources") then
+        [.domainSources[] as $source | $sources[$source][]] as $domains |
+        if .requireDomains and ($domains | length == 0) then
+          error("no domains found in \(.domainSources | join(", "))")
         else
-          .
+          .domain = ((.domain // []) + $domains | unique)
         end
-      )
-    ' "$BLACKLIST_TPL_JSON" > "$tmp_blacklist" && mv "$tmp_blacklist" "$BLACKLIST_JSON"
-
-  log_info "proxy" "generate $WHITELIST_JSON from $WHITELIST_TPL_JSON"
-  local tmp_whitelist
-  tmp_whitelist=$(mktemp)
-  jq \
-    --argjson devops "$devops_domains_json" \
-    --argjson speedup "$speedup_domains_json" \
-    --argjson direct_custom "$direct_custom_domains_json" \
-    '
-      map(
-        if .remarks == "Proxy|DevOps" then
-          .domain = ((.domain // []) + $devops | unique)
-        elif .remarks == "Proxy|SpeedUP" then
-          .domain = ((.domain // []) + $speedup | unique)
-        elif .remarks == "Direct|Custom" then
-          .domain = ((.domain // []) + $direct_custom | unique)
-        else
-          .
-        end
-      )
-    ' "$WHITELIST_TPL_JSON" > "$tmp_whitelist" && mv "$tmp_whitelist" "$WHITELIST_JSON"
+      else
+        .
+      end | del(.domainSources, .requireDomains)
+    )
+  '
 }
 
-generate_hk_blacklist() {
-  log_info "proxy" "build openai domains for hk blacklist from $OPENAI_TXT"
-  local openai_domains_json
-  openai_domains_json=$(build_domains_json "$OPENAI_TXT")
+generate_rules() (
+  umask 077
+  stage=$(mktemp -d .rules.XXXXXX) || return 1
+  trap 'rm -f -- "$stage/blacklist.json" "$stage/whitelist.json" "$stage/blacklist_hk.json"; rmdir -- "$stage"' EXIT
 
-  log_info "proxy" "generate $BLACKLIST_HK_JSON from $BLACKLIST_HK_TPL_JSON"
-  local tmp_blacklist_hk
-  tmp_blacklist_hk=$(mktemp)
-  jq \
-    --argjson openai "$openai_domains_json" \
-    '
-      map(
-        if .remarks == "Proxy|OpenAI" then
-          .domain = ((.domain // []) + $openai | unique)
-        else
-          .
-        end
-      )
-    ' "$BLACKLIST_HK_TPL_JSON" > "$tmp_blacklist_hk" && mv "$tmp_blacklist_hk" "$BLACKLIST_HK_JSON"
-}
+  for name in blacklist whitelist blacklist_hk; do
+    template="tpl/${name}_tpl.json"
+    log_info "proxy" "generate $name.json from $template"
+    if ! render_rules "$template" > "$stage/$name.json"; then
+      log_error "proxy" "failed to generate $name.json from $template"
+      return 1
+    fi
+  done
+
+  for name in blacklist whitelist blacklist_hk; do
+    mv -- "$stage/$name.json" "$name.json" || return 1
+  done
+)
 
 final_commit_and_push() {
   local commit_choice
@@ -147,9 +124,8 @@ if [ "$force_input" = "y" ] || [ "$force_input" = "yes" ]; then
 fi
 
 run_gen_scripts "$force_choice"
-generate_main_rules
-generate_hk_blacklist
+generate_rules
 log_info "proxy" "all rules generated"
-log_info "proxy" "generated files: $BLACKLIST_JSON, $WHITELIST_JSON, $BLACKLIST_HK_JSON"
+log_info "proxy" "generated files: blacklist.json, whitelist.json, blacklist_hk.json"
 
 final_commit_and_push
